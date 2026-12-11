@@ -45,11 +45,13 @@ Stack: Python 3.12, FastAPI, asyncpg (raw SQL), httpx, Postgres 16, Docker Compo
 - When the cap is full, a sync call gets **503 `tool_busy`** with `Retry-After`. Failing fast keeps gateway connections free and gives the agent a clear signal; queueing would hide overload. Background calls stay `pending` and try again later.
 - Breaker per tool in `circuits`. After 5 consecutive retryable failures it opens for a cooldown. After the cooldown, exactly one caller wins an atomic `UPDATE` to `half_open` and becomes the probe. Its success closes the circuit; its failure re-opens it.
 - Only 5xx, timeouts and connection errors count as failures; 4xx doesn't. Every retry re-checks the breaker and re-acquires a slot.
+- The slot is released during the backoff wait, so a sleeping retry doesn't block other calls.
+- Load shedding per process: past `MAX_INFLIGHT_CALLS` (256) open `POST /calls` requests, the middleware answers **503 `overloaded`** before parsing or touching the database. Without it, an overloaded process kept accepting work, latency went to 15 s and goodput fell below half of capacity. A shed request is logged and counted in `/metrics`, but not audited: it never became a call, and auditing it would cost the database write the shed exists to avoid.
 
 ## 6. Safety filters
 
 - A filter is a small class with `name`, `stage` (input/output) and `run(ctx) -> allow | modify | flag | block`, registered in a dict. A tool's `filters` list (data, not code) picks which ones apply.
-- **size_limit**: always on, runs in middleware on the raw body before JSON parsing (max bytes and max nesting depth). Misses: a small body that's expensive to process, such as a huge regex input.
+- **size_limit**: always on. It runs first in the request handler on the raw body, before JSON parsing: `Content-Length`, then a capped streaming read, then a byte scan for nesting depth. It returns 413. Misses: a small body that's expensive to process, such as a huge regex input.
 - **url_guard**: checks every string in the input that parses as a URL. It allows only http/https and blocks loopback, private, link-local, metadata, multicast and reserved addresses, including encodings such as `0x7f.1` and `2130706433`. It resolves hostnames and blocks if any address is internal or resolution fails. Misses: DNS rebinding between our check and the tool's fetch, and redirects followed by the tool.
 - **injection**: regexes for path traversal, shell metacharacters with commands, and SQL patterns; blocks. Misses: encodings and obfuscation; legitimate text can also trigger false positives.
 - **pii_mask**: masks emails and phone numbers in the result. The audit log is always masked. Misses: names, addresses, unusual phone formats, PII in images or base64.
@@ -87,8 +89,33 @@ Stack: Python 3.12, FastAPI, asyncpg (raw SQL), httpx, Postgres 16, Docker Compo
 
 ## Changes during the day
 
-_None yet._
+- Change request: _not received yet. Add the plan, the trade-offs and what was cut here._
+- A call with a `webhook_url` always runs in the background, even with `mode: sync`.
+- A retry that finds the circuit open or the cap full still counts as an attempt, but doesn't call the tool. This keeps retries bounded and makes them respect the breaker.
+- After a crash, the recovery worker may send one more request than `MAX_ATTEMPTS`, under the same key, because the tool's dedupe makes it a lookup rather than a second run.
+- The tool HTTP client ignores env proxies and doesn't follow redirects, so the destination the URL guard checks is the one we actually reach.
+- The injection filter also scans URL-decoded forms (`..%2f`).
+- PII phone masking is phone-shaped only, after it damaged audit timestamps (see the AI log).
+- Gateway overhead is measured in the middleware for the whole request, minus the time spent inside the tool.
+- Load testing found three bottlenecks, fixed in this order: an `audit_head` lock held across client round trips (now one PL/pgSQL statement each for admit, audit append and finalise), synchronous stdout logging on the event loop (now a queue and a logging thread), and a missing `sniffio` that made httpcore retry a failing import on every request (now pinned). The pool also skips asyncpg's reset query on release, since the gateway keeps no session state.
+- Added per-process load shedding (`503 overloaded`) after an overload test showed congestion collapse.
 
 ## What I've proven
 
-_Filled in at the end._
+Run `pytest -q`: every row below has at least one test.
+
+| # | Feature | Pts | Proof (tests/…) | Status |
+|---|---|---|---|---|
+| 1 | Tool registry | 4 | `test_registry`: register/list, bad schema 400, schema 422 with field path and tool not called | Done |
+| 2 | Policy engine | 10 | `test_registry::test_forbidden_tool_is_403`, `test_rate_limit`: 50 at once gives exactly 10/40, per agent and per tool, survives restart, window slides | Done |
+| 3 | Idempotency | 10 | `test_idempotency`: duplicate during and after (tool ran once, same body), 10 concurrent duplicates, 409 on new input, per-agent scope, replays don't use quota | Done |
+| 4 | Retries | 6 | `test_retries`: flaky calls all end final, N attempts with growing gaps, 4xx not retried, timeout while `/health` stays fast, connection error | Done |
+| 5 | Crash safety | 10 | `test_crash`: kill -9 mid-call, restart, same key returns the result, tool executed once; `on_crash: fail` gives `outcome_unknown` | Done |
+| 6 | Audit chain | 10 | `test_audit`: edit reported (hash_mismatch), middle delete reported (missing plus broken_link), 30 concurrent writes give no fork and contiguous seq; PII masked in audit (`test_filters`) | Done |
+| 7 | Concurrency | 10 | `test_concurrency`: 20 slow calls with cap 5 (peak 5), background calls queue, breaker opens/recovers/re-opens on a failed probe, retries respect the breaker, overload shed with 503; `test_crash::test_crash_does_not_leak_slot` | Done |
+| 8 | Safety filters | 12 | `test_filters`: 16 internal URLs blocked and tool not called, injection, PII in response and audit, flagged injection, bad shape/oversize blocked and audited, 5 MB and deep nesting give 413, per-tool config, fail closed, new-filter example; `test_pii_unit` | Done |
+| 9 | Async + webhooks | 8 | `test_webhooks_approvals`: poll, signed webhook, retried with the same delivery ID, one changed byte fails the signature, internal webhook URL blocked; `test_crash::test_background_call_with_webhook_survives_crash` | Done |
+| 10 | Approval | 5 | `test_webhooks_approvals`: self-approval 403, approve then run, expiry gives 410 and a late approve gives 409, reject, all audited | Done |
+| 11 | Credentials | 5 | `test_credentials`: tool receives it; never in responses, the gateway log file, audit, calls or webhook rows; stored encrypted; rotation mid-flight | Done |
+| 12 | Audit at scale | 5 | `test_audit`: paging while writing (no skip or duplicate), newest three deleted reported, incremental verify reads only new rows. Not measured at 1M rows. | Mostly |
+| 13 | Performance | 5 | `perf/loadtest.py`: 200 RPS for 5 min and 400 RPS for 60 s, all checks on, overhead p95 under 50 ms; numbers in the README | Done |
