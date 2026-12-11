@@ -32,7 +32,7 @@ def new_stats() -> dict:
     @returns - Stats dict
     """
     return {"received": 0, "executions": 0, "in_flight": 0, "peak_in_flight": 0,
-            "keys": defaultdict(lambda: {"received": 0, "executed": 0, "times": []}), "auth": []}
+            "keys": defaultdict(lambda: {"received": 0, "executed": 0, "times": [], "auth": None}), "auth": []}
 
 
 stats: dict[str, dict] = defaultdict(new_stats)
@@ -67,6 +67,7 @@ async def handle(tool: str, request: Request, fn) -> JSONResponse:
     st["keys"][key]["received"] += 1
     st["keys"][key]["times"].append(time.time())
     st["auth"].append(request.headers.get("authorization"))
+    st["keys"][key]["auth"] = request.headers.get("authorization")
     dk = (bucket, key)
     while dk in inflight:
         await asyncio.shield(inflight[dk])

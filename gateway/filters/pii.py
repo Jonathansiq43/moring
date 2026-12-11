@@ -6,8 +6,9 @@ from typing import Any
 from .base import Filter, FilterContext, FilterResult, map_strings
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
-# Digit runs with separators; the lookarounds keep UUID segments and timestamps out.
-PHONE_RE = re.compile(r"(?<![\w-])\+?\(?\d[\d\s().-]{5,}\d(?![\w-])")
+# Phone-shaped groups only; the lookarounds keep UUID segments, timestamps, versions and IPs out.
+PHONE_RE = re.compile(
+    r"(?<![\w.:/+-])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{1,4}\)[\s.-]?|\d{1,4}[\s.-])(?:\d{2,4}[\s.-])?\d{3,4}(?![\w.:/-])")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 IPV4_RE = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
 
@@ -20,8 +21,7 @@ def _phone(m: re.Match) -> str:
     """
     text = m.group(0)
     digits = sum(c.isdigit() for c in text)
-    has_sep = text.startswith("+") or any(c in text for c in " ()-.")
-    if not 7 <= digits <= 15 or not has_sep or DATE_RE.fullmatch(text) or IPV4_RE.fullmatch(text):
+    if not 7 <= digits <= 15 or DATE_RE.fullmatch(text) or IPV4_RE.fullmatch(text):
         return text
     return "[PHONE]"
 

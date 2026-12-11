@@ -1,6 +1,7 @@
 """Blocks inputs with path traversal, shell or SQL injection patterns."""
 
 import re
+from urllib.parse import unquote
 
 from .base import Filter, FilterContext, FilterResult, walk_strings
 
@@ -28,7 +29,23 @@ class InjectionCheck(Filter):
         @returns - block or allow
         """
         for path, text in walk_strings(ctx.value):
-            for kind, pattern in PATTERNS.items():
-                if pattern.search(text):
-                    return FilterResult("block", f"{path}: {kind} pattern")
+            for variant in _decoded(text):
+                for kind, pattern in PATTERNS.items():
+                    if pattern.search(variant):
+                        return FilterResult("block", f"{path}: {kind} pattern")
         return FilterResult()
+
+
+def _decoded(text: str) -> list[str]:
+    """The text plus its URL-decoded forms, so %2e%2e%2f and ..%2f match like ../.
+
+    @param text - Input string
+    @returns - Distinct variants to scan
+    """
+    variants = [text]
+    for _ in range(2):
+        nxt = unquote(variants[-1])
+        if nxt == variants[-1]:
+            break
+        variants.append(nxt)
+    return variants
