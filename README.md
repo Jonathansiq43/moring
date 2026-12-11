@@ -2,7 +2,7 @@
 
 A gateway between AI agents and the tools they call. It does schema checks, permissions, an exact rate limit, idempotency, retries with backoff, crash recovery, a per-tool concurrency cap, a circuit breaker, safety filters, signed webhooks, human approval, encrypted tool credentials, and a hash-chained audit log. Python 3.12, FastAPI, asyncpg, Postgres 16.
 
-Docs: [design note](docs/DESIGN.md), [API and tool contract](docs/API.md), [AI log](docs/AI-LOG.md).
+Docs: [design note](docs/DESIGN.md), [API and tool contract](docs/API.md), [test results](docs/TESTS.md), [AI log](docs/AI-LOG.md).
 
 ## How to run
 
@@ -18,6 +18,31 @@ curl -s localhost:8000/calls -H 'X-Agent-Id: agent-1' -H 'Idempotency-Key: demo-
   -H 'Content-Type: application/json' -d '{"tool":"pii","input":{}}'
 curl -s localhost:8000/audit/verify
 ```
+
+### Without Docker
+
+Any Postgres 16 works; set `DATABASE_URL` to it. Or use the embedded one (`pgserver`), which keeps running in `.pgdata/` after the command exits. Then start the stubs and the gateway in two terminals with the same env.
+
+```bash
+python -m venv .venv && .venv/bin/pip install -r requirements-dev.txt pgserver
+export DATABASE_URL=$(.venv/bin/python -c "import pgserver; print(pgserver.get_server('.pgdata', cleanup_mode=None).get_uri())")
+export SEED_FILE=config/seed.json STUBS_URL=http://127.0.0.1:8001 URL_GUARD_ALLOWLIST=127.0.0.1:8001 ECHO_TOOL_KEY=sk-echo-demo-0001
+.venv/bin/python -m uvicorn stubs.app:app --port 8001 &
+.venv/bin/python -m uvicorn gateway.main:app --port 8000
+```
+
+PowerShell:
+
+```powershell
+python -m venv .venv; .venv\Scripts\pip install -r requirements-dev.txt pgserver
+$env:DATABASE_URL = .venv\Scripts\python -c "import pgserver; print(pgserver.get_server('.pgdata', cleanup_mode=None).get_uri())"
+$env:SEED_FILE = 'config/seed.json'; $env:STUBS_URL = 'http://127.0.0.1:8001'
+$env:URL_GUARD_ALLOWLIST = '127.0.0.1:8001'; $env:ECHO_TOOL_KEY = 'sk-echo-demo-0001'
+Start-Process .venv\Scripts\python -ArgumentList '-m','uvicorn','stubs.app:app','--port','8001'
+.venv\Scripts\python -m uvicorn gateway.main:app --port 8000
+```
+
+If a system HTTP proxy is set, use `curl --noproxy '*'` for the calls above.
 
 Key settings (env vars, see `gateway/config.py`):
 
@@ -36,8 +61,6 @@ Key settings (env vars, see `gateway/config.py`):
 | `URL_GUARD_ALLOWLIST` | `stubs:8001` | `host:port` pairs the URL guard lets through (test webhook receiver) |
 | `MAX_INFLIGHT_CALLS` | 256 | Open `POST /calls` per process before it sheds with 503 `overloaded`; 0 turns it off |
 | `DB_POOL_SIZE` | 20 | Postgres connections per process |
-| `MAX_INFLIGHT_CALLS` | 256 | Open `POST /calls` per process before it sheds with 503 `overloaded`; 0 turns it off |
-| `DB_POOL_SIZE` | 20 | Postgres connections per process |
 
 ## How to test
 
@@ -52,7 +75,7 @@ python -m venv .venv && .venv/bin/pip install -r requirements-dev.txt pgserver
 .venv/bin/python -m pytest -q
 ```
 
-The tests start real gateway and stub processes on free ports and hard-kill them for the crash tests; crash tests get their own database. There are 99 tests and the suite takes about 90 s.
+The tests start real gateway and stub processes on free ports and hard-kill them for the crash tests; crash tests get their own database. There are 99 tests and the suite takes about 70 s; each scenario and its last result is listed in [docs/TESTS.md](docs/TESTS.md).
 
 ## Decisions and trade-offs
 

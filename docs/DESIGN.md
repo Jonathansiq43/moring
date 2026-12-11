@@ -2,6 +2,140 @@
 
 Stack: Python 3.12, FastAPI, asyncpg (raw SQL), httpx, Postgres 16, Docker Compose. All shared state lives in Postgres, so a restart or a second gateway instance sees the same limits, slots, breaker and chain. No Redis: one fewer moving part, and Postgres row locks give the exactness we need.
 
+## Workflow
+
+### Components
+
+```mermaid
+flowchart LR
+    Agent["AI agent"] -->|"POST /calls<br/>X-Agent-Id, Idempotency-Key"| API
+    Human["Approver"] -->|"approve / reject"| API
+    subgraph GW["Gateway process"]
+        API["HTTP API<br/>call pipeline"]
+        WK["Background worker"]
+    end
+    API <--> PG[("Postgres<br/>calls, limits, slots, breakers,<br/>audit log, webhook outbox")]
+    WK <--> PG
+    API -->|"Idempotency-Key = call_id"| Tools["Tools"]
+    WK -->|"Idempotency-Key = call_id"| Tools
+    WK -->|"signed webhook"| Hook["Agent's webhook URL"]
+```
+
+### One call, step by step
+
+Cheap checks run first; the tool is only called once every check has passed. Rejections from the size, permission, schema, filter and rate-limit checks are also written to the audit log.
+
+```mermaid
+flowchart TD
+    IN["POST /calls"] --> SHED{"Process already has<br/>MAX_INFLIGHT_CALLS open?"}
+    SHED -->|yes| R503A["503 overloaded"]
+    SHED -->|no| SIZE{"Body over 256 KiB or<br/>nested deeper than 32?"}
+    SIZE -->|yes| R413["413 blocked_by_filter"]
+    SIZE -->|no| BASIC{"Valid JSON, X-Agent-Id set,<br/>tool exists?"}
+    BASIC -->|no| R400["400 / 404"]
+    BASIC -->|yes| PERM{"Agent may use the tool?"}
+    PERM -->|no| R403["403 forbidden"]
+    PERM -->|yes| SCHEMA{"Input matches the<br/>tool's JSON Schema?"}
+    SCHEMA -->|no| R422["422 schema_validation"]
+    SCHEMA -->|yes| INF{"Input filters pass?<br/>url_guard, injection"}
+    INF -->|no| R400B["400 blocked_by_filter"]
+    INF -->|yes| ADMIT["admit_call, one transaction:<br/>claim the idempotency key,<br/>then the rate-limit slot"]
+    ADMIT -->|"key already used"| REPLAY{"Same input?"}
+    REPLAY -->|yes| SAME["Return the stored response<br/>(waits while it still runs)"]
+    REPLAY -->|no| R409["409 idempotency_conflict"]
+    ADMIT -->|"over 10 per minute"| R429["429 rate_limited"]
+    ADMIT -->|admitted| MODE{"Kind of call?"}
+    MODE -->|"destructive tool"| APPR["202 pending_approval<br/>waits for a human"]
+    MODE -->|"async or webhook_url"| BG["202 pending<br/>the worker runs it"]
+    MODE -->|sync| BRK
+
+    subgraph EXEC["Execute: same code for sync requests and the worker"]
+        BRK{"Circuit closed and<br/>a concurrency slot free?"} -->|yes| CALL["Call the tool<br/>Idempotency-Key = call_id"]
+        CALL --> RES{"Tool answer"}
+        RES -->|"5xx, timeout,<br/>connection error"| RETRY{"Attempts left?"}
+        BRK -->|"no, on a retry"| RETRY
+        RETRY -->|"yes, after backoff"| BRK
+        RETRY -->|no| FAIL["502 tool_failed"]
+        RES -->|4xx| REJ["422 tool_rejected"]
+        RES -->|2xx| OUTF{"Output filters: shape, size,<br/>PII mask, injection flag,<br/>secret redaction"}
+        OUTF -->|blocked| UNSAFE["502 unsafe_output"]
+        OUTF -->|ok| OK["200 succeeded"]
+    end
+
+    BRK -->|"no, first attempt"| R503B["503 tool_busy / circuit_open<br/>row deleted, key reusable"]
+    OK --> FIN
+    FAIL --> FIN
+    REJ --> FIN
+    UNSAFE --> FIN
+    FIN["finalize_call, one transaction:<br/>stored response + audit record<br/>+ webhook outbox row"]
+```
+
+### Call states
+
+```mermaid
+stateDiagram-v2
+    [*] --> running: sync call admitted
+    [*] --> pending: async or webhook_url
+    [*] --> pending_approval: destructive tool
+    pending_approval --> pending: approved by someone else
+    pending_approval --> rejected: approver rejects (403)
+    pending_approval --> expired: nobody decides in time (410)
+    pending --> running: worker claims it
+    running --> pending: background call finds cap full or circuit open
+    running --> running: lease ran out (owner crashed), worker resumes it
+    running --> succeeded
+    running --> failed: retries used up, unsafe output, tool 4xx, outcome_unknown
+    succeeded --> [*]
+    failed --> [*]
+    rejected --> [*]
+    expired --> [*]
+```
+
+A sync call that finds the cap full or the circuit open before its first attempt never ran, so its row is deleted instead of finalised.
+
+### Background work, crash recovery and webhooks
+
+The worker runs inside every gateway process. It wakes every `WORKER_POLL_S`, or straight away when a call is queued or approved. `FOR UPDATE SKIP LOCKED` lets several gateways share the work without taking the same row.
+
+```mermaid
+flowchart TD
+    TICK["Worker wakes"] --> EXP["Expire approvals past their deadline<br/>(410 expired, audited)"]
+    EXP --> CLAIM["Claim up to 50 calls:<br/>pending and due, or running<br/>with an expired lease"]
+    CLAIM --> WAS{"Was it running?"}
+    WAS -->|"no"| RUN["Run it through Execute"]
+    WAS -->|"yes: owner crashed"| ONC{"Tool has on_crash = fail<br/>and an attempt had started?"}
+    ONC -->|yes| UNK["Finalise as 502 outcome_unknown"]
+    ONC -->|no| RESEND["Resend through Execute<br/>with the same Idempotency-Key"]
+    CLAIM --> HOOKS["Deliver due webhooks"]
+    HOOKS --> SIGN["POST body with X-Webhook-Id,<br/>X-Webhook-Timestamp,<br/>X-Webhook-Signature = HMAC-SHA256"]
+    SIGN -->|2xx| DONE["Mark delivered"]
+    SIGN -->|"error or timeout"| LATER["Retry later with backoff,<br/>same X-Webhook-Id"]
+    HOOKS --> SLEEP["Sleep until the next tick"]
+```
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant G as Gateway API
+    participant DB as Postgres
+    participant W as Worker
+    participant T as Tool
+    participant R as Webhook receiver
+    A->>G: POST /calls with mode async and webhook_url
+    G->>DB: admit_call inserts the call as pending
+    G-->>A: 202 with call_id
+    W->>DB: claim the call, set running with a lease
+    W->>T: POST with Idempotency-Key = call_id
+    Note over W,T: If the gateway dies here, the lease expires<br/>and any worker resends under the same key
+    T-->>W: result
+    W->>DB: finalize_call stores result, audit record and outbox row
+    W->>DB: claim the due webhook delivery
+    W->>R: signed POST with X-Webhook-Id
+    R-->>W: 2xx
+    W->>DB: mark delivered
+    A->>G: GET /calls/call_id (polling also works)
+```
+
 ## 1. Data model
 
 - `tools`: `name` PK, `url`, `input_schema`, `output_schema` (optional), `risk` (read/write/destructive), `filters` (jsonb list of filter names), `max_concurrency`, `timeout_s`, `max_output_bytes`, `on_crash` (retry/fail).
@@ -33,7 +167,7 @@ Stack: Python 3.12, FastAPI, asyncpg (raw SQL), httpx, Postgres 16, Docker Compo
 ## 4. Audit chain
 
 - `hash = sha256(prev_hash + canonical(seq, created_at, agent, tool, call_id, event, payload))`.
-- Writers lock the single `audit_head` row (`SELECT … FOR UPDATE`), take `seq + 1`, insert and update the head in the same transaction. Two records can never claim the same previous record. `seq` stays contiguous and commits in order, which makes keyset paging stable.
+- Writers call `audit_append` (PL/pgSQL), which bumps the single `audit_head` row with `UPDATE … RETURNING`, inserts the record and updates the head in one statement. The head row lock serialises writers. Two records can never claim the same previous record. `seq` stays contiguous and commits in order, which makes keyset paging stable.
 - The final call state and its audit row are written in one transaction, so a crash can't leave a finished call without an audit record.
 - Verify walks by `seq` and recomputes the hashes. An edit gives a hash mismatch, and a middle delete gives a `seq` gap or broken link. A tail delete shows up because `audit_head` no longer matches the last row.
 - Personal data: the audit log stores masked input and output always, for every tool. The raw values are never persisted in the log.
@@ -102,7 +236,7 @@ Stack: Python 3.12, FastAPI, asyncpg (raw SQL), httpx, Postgres 16, Docker Compo
 
 ## What I've proven
 
-Run `pytest -q`: every row below has at least one test.
+Run `pytest -q`: every row below has at least one test. Each test's scenario and last result are in [TESTS.md](TESTS.md).
 
 | # | Feature | Pts | Proof (tests/…) | Status |
 |---|---|---|---|---|

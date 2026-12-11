@@ -7,3 +7,4 @@ perf/results/
 .env
 # Scratch output from local perf runs.
 /perf-*
+/run-*
