@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import asyncpg
@@ -16,6 +17,8 @@ import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
+# Test traffic is all local; an HTTP proxy from the environment must not sit in the middle.
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
 WEBHOOK_SECRET = "test-webhook-secret"
 
 # Short timeouts so retries, leases and breakers play out in seconds.
@@ -98,7 +101,11 @@ class Proc:
     def kill(self) -> None:
         """Hard kill (SIGKILL / TerminateProcess): no cleanup runs."""
         if self.proc and self.proc.poll() is None:
-            self.proc.kill()
+            if os.name == "nt":
+                # A venv python.exe on Windows is a launcher; the server is its child.
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)], capture_output=True)
+            else:
+                self.proc.kill()
             self.proc.wait(10)
 
 
@@ -153,7 +160,9 @@ def make_db(admin_url):
                 await conn.execute(f'CREATE DATABASE "{name}"')
             finally:
                 await conn.close()
-        asyncio.run(go())
+        # A thread, because async tests call this from inside a running loop.
+        with ThreadPoolExecutor(1) as ex:
+            ex.submit(asyncio.run, go()).result()
         return _db_url(admin_url, name)
     return make
 

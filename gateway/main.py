@@ -95,8 +95,9 @@ async def lifespan(app: FastAPI):
     """
     logs.setup_logging()
     pool = await create_pool(settings.database_url, settings.db_pool_size)
+    # No env proxies and no redirects: the URL guard must see the real destination.
     client = httpx.AsyncClient(limits=httpx.Limits(max_connections=500, max_keepalive_connections=100),
-                               timeout=None, follow_redirects=False)
+                               timeout=None, follow_redirects=False, trust_env=False)
     gw = Gateway(pool, client)
     app.state.gw = gw
     if settings.seed_file:
