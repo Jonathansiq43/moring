@@ -57,6 +57,8 @@ class Settings:
     seed_file: str = field(default_factory=lambda: os.environ.get("SEED_FILE", ""))
     sync_wait_s: float = field(default_factory=lambda: _env_float("SYNC_WAIT_S", 30.0))
     db_pool_size: int = field(default_factory=lambda: _env_int("DB_POOL_SIZE", 20))
+    # POST /calls requests one process works on at once before it answers 503 overloaded; 0 = no limit.
+    max_inflight_calls: int = field(default_factory=lambda: _env_int("MAX_INFLIGHT_CALLS", 256))
 
     def lease_s(self, timeout_s: float) -> float:
         """Lease length for one attempt.

@@ -14,9 +14,18 @@ GENESIS = "0" * 64
 VERIFY_BATCH = 5000
 
 
+def _field(v: str | None) -> str:
+    """Length-prefixed field, same as the SQL audit_field().
+
+    @param v - Field value
+    @returns - "len:value", or "-1:" for NULL
+    """
+    return "-1:" if v is None else f"{len(v)}:{v}"
+
+
 def record_hash(prev_hash: str, seq: int, created_at: datetime, agent_id: str | None,
                 tool_name: str | None, call_id: str | None, event: str, payload: str) -> str:
-    """Hash one record together with the hash before it.
+    """Hash one record together with the hash before it. Must match audit_append() in schema.sql.
 
     @param prev_hash - Hash of the previous record
     @param seq - Sequence number
@@ -28,18 +37,30 @@ def record_hash(prev_hash: str, seq: int, created_at: datetime, agent_id: str | 
     @param payload - Canonical JSON payload text
     @returns - Hex sha256
     """
-    body = canonical.dumps([seq, created_at.isoformat(timespec="microseconds"), agent_id, tool_name,
-                            call_id, event, payload])
-    return canonical.sha256(prev_hash + "|" + body)
+    fields = [created_at.isoformat(timespec="microseconds"), agent_id, tool_name, call_id, event, payload]
+    return canonical.sha256(prev_hash + "|" + str(seq) + "|" + "|".join(_field(f) for f in fields))
 
 
-async def append(conn: asyncpg.Connection, event: str, *, agent_id: str | None, tool_name: str | None,
-                 call_id: Any = None, payload: dict | None = None, secrets: Iterable[str] = ()) -> int:
-    """Append a record. Must run inside the caller's transaction.
+def prepare(payload: dict | None, secrets: Iterable[str]) -> tuple[datetime, str, str]:
+    """Mask, redact and serialise a payload, and stamp the time.
 
-    Payloads are always PII-masked and credential-redacted before they are stored.
+    @param payload - Event details
+    @param secrets - Credential values that must never be stored
+    @returns - (created_at, its ISO text, payload text)
+    """
+    created_at = datetime.now(timezone.utc)
+    text = canonical.dumps(redact(mask_value(payload or {}), list(secrets)))
+    return created_at, created_at.isoformat(timespec="microseconds"), text
 
-    @param conn - Connection inside an open transaction
+
+async def append(conn: asyncpg.Connection | asyncpg.Pool, event: str, *, agent_id: str | None,
+                 tool_name: str | None, call_id: Any = None, payload: dict | None = None,
+                 secrets: Iterable[str] = ()) -> int:
+    """Append a record. Payloads are always PII-masked and credential-redacted first.
+
+    On a pool this is one autocommit statement; on a connection it joins the open transaction.
+
+    @param conn - Connection (in a transaction) or pool
     @param event - Event name, e.g. call_succeeded
     @param agent_id - Calling agent
     @param tool_name - Tool name
@@ -48,33 +69,20 @@ async def append(conn: asyncpg.Connection, event: str, *, agent_id: str | None, 
     @param secrets - Credential values that must never be stored
     @returns - The new record's seq
     """
-    clean = redact(mask_value(payload or {}), list(secrets))
-    payload_text = canonical.dumps(clean)
-    call_id = str(call_id) if call_id else None
-    # The head row lock serialises writers, so two records can't share a predecessor.
-    head = await conn.fetchrow("SELECT last_seq, last_hash FROM audit_head WHERE id = 1 FOR UPDATE")
-    seq = head["last_seq"] + 1
-    created_at = datetime.now(timezone.utc)
-    h = record_hash(head["last_hash"], seq, created_at, agent_id, tool_name, call_id, event, payload_text)
-    await conn.execute(
-        "INSERT INTO audit_log (seq, created_at, agent_id, tool_name, call_id, event, payload, prev_hash, hash)"
-        " VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        seq, created_at, agent_id, tool_name, call_id, event, payload_text, head["last_hash"], h)
-    await conn.execute("UPDATE audit_head SET last_seq = $1, last_hash = $2 WHERE id = 1", seq, h)
-    return seq
+    created_at, created_text, text = prepare(payload, secrets)
+    return await conn.fetchval("SELECT audit_append($1, $2, $3, $4, $5, $6, $7)", created_at, created_text,
+                               agent_id, tool_name, str(call_id) if call_id else None, event, text)
 
 
 async def append_tx(pool: asyncpg.Pool, event: str, **kw) -> int:
-    """Append a record in its own transaction.
+    """Append a record in its own single-statement transaction.
 
     @param pool - Connection pool
     @param event - Event name
     @param kw - Same keyword arguments as append()
     @returns - The new record's seq
     """
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            return await append(conn, event, **kw)
+    return await append(pool, event, **kw)
 
 
 async def verify(pool: asyncpg.Pool, incremental: bool = False) -> dict:

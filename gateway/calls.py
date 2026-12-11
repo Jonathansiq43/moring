@@ -12,7 +12,7 @@ import httpx
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
-from . import audit, canonical, concurrency, credentials, logs, metrics, webhooks
+from . import audit, canonical, concurrency, credentials, logs, metrics
 from .config import settings
 from .errors import ApiError
 from .filters import FilterBlocked, run_stage
@@ -214,9 +214,8 @@ class Gateway:
         @param tool - Tool row
         @returns - (status, body, headers)
         """
-        started = time.perf_counter()
         try:
-            status, body, tool_s = await self.execute(call, tool, background=False)
+            status, body, _ = await self.execute(call, tool, background=False)
         except Busy as b:
             # It never ran, so free the idempotency key for a retry.
             await self.pool.execute("DELETE FROM calls WHERE id = $1 AND status = 'running'", call["id"])
@@ -225,9 +224,7 @@ class Gateway:
                            {"Retry-After": str(max(1, int(b.retry_after + 0.999)))})
             await self.reject(call["agent_id"], call["tool_name"], err, call["input"])
             raise err
-        overhead = (time.perf_counter() - started - tool_s) * 1000
-        metrics.overhead_ms.append(overhead)
-        return status, body, {"X-Gateway-Overhead-Ms": f"{overhead:.2f}"}
+        return status, body, {}
 
     async def replay(self, agent_id: str, idem_key: str, request_hash: str) -> tuple[int, dict, dict] | None:
         """Answer a duplicate key with the original call's response.
@@ -348,6 +345,7 @@ class Gateway:
             finally:
                 elapsed = time.perf_counter() - t0
                 tool_s += elapsed
+                logs.tool_time_var.get()[0] += elapsed
                 metrics.tool_latency_ms[name].append(elapsed * 1000)
                 await concurrency.release_slot(self.pool, name, slot, call_id)
             kind = res[0]
@@ -406,30 +404,23 @@ class Gateway:
         @returns - False when another worker already finalised it
         """
         final = body.get("status", "failed")
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
-                row = await conn.fetchrow(
-                    "UPDATE calls SET status = $2, response_status = $3, response = $4, lease_until = NULL,"
-                    " updated_at = now() WHERE id = $1 AND status = ANY($5::text[])"
-                    " RETURNING webhook_url, created_at, attempts",
-                    call["id"], final, http_status, body, list(from_states))
-                if row is None:
-                    return False
-                if row["webhook_url"]:
-                    await webhooks.enqueue(conn, str(call["id"]), row["webhook_url"], canonical.dumps(
-                        {"call_id": str(call["id"]), "status": final, "http_status": http_status, "response": body}))
-                payload = {
-                    "input": call["input"], "status": final, "http_status": http_status,
-                    "attempts": row["attempts"], "started_at": row["created_at"].isoformat(),
-                    "finished_at": datetime.now(timezone.utc).isoformat(), "response": body,
-                    "filter_events": events, "request_id": call.get("request_id"),
-                }
-                payload.update(extra or {})
-                await audit.append(conn, event or f"call_{final}", agent_id=call["agent_id"],
-                                   tool_name=call["tool_name"], call_id=call["id"], payload=payload, secrets=secrets)
+        payload = {
+            "input": call["input"], "status": final, "http_status": http_status,
+            "attempts": body.get("attempts", call["attempts"]), "started_at": call["created_at"].isoformat(),
+            "finished_at": datetime.now(timezone.utc).isoformat(), "response": body,
+            "filter_events": events, "request_id": call.get("request_id"),
+        }
+        payload.update(extra or {})
+        created_at, created_text, text = audit.prepare(payload, secrets)
+        # One statement: state, webhook outbox and audit record commit together (finalize_call in schema.sql).
+        seq = await self.pool.fetchval(
+            "SELECT finalize_call($1, $2, $3, $4, $5, $6, $7, $8, $9)", call["id"], final, http_status, body,
+            list(from_states), event or f"call_{final}", created_at, created_text, text)
+        if seq is None:
+            return False
         metrics.outcomes[final] += 1
         logs.info("call finished", call_id=str(call["id"]), tool=call["tool_name"], status=final,
-                  http_status=http_status, attempts=row["attempts"])
+                  http_status=http_status, attempts=payload["attempts"])
         return True
 
     # ---- background ----------------------------------------------------

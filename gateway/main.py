@@ -36,6 +36,7 @@ class RequestIdMiddleware:
         @param app - Inner app
         """
         self.app = app
+        self.calls_in_flight = 0
 
     async def __call__(self, scope, receive, send):
         """ASGI entry point.
@@ -49,25 +50,47 @@ class RequestIdMiddleware:
         incoming = dict(scope["headers"]).get(b"x-request-id", b"").decode()[:64]
         rid = incoming if ID_RE.match(incoming or "") else uuid.uuid4().hex
         token = logs.request_id_var.set(rid)
+        tool_time = [0.0]
+        tool_token = logs.tool_time_var.set(tool_time)
         started = time.perf_counter()
         status = {"code": 500}
+        is_call = scope["method"] == "POST" and scope["path"] == "/calls"
 
         async def _send(msg):
-            """Add the header and remember the status.
+            """Add headers and remember the status.
 
             @param msg - ASGI message
             """
             if msg["type"] == "http.response.start":
                 status["code"] = msg["status"]
-                msg["headers"] = list(msg.get("headers", [])) + [(b"x-request-id", rid.encode())]
+                headers = list(msg.get("headers", [])) + [(b"x-request-id", rid.encode())]
+                if is_call and not shed:
+                    overhead = (time.perf_counter() - started - tool_time[0]) * 1000
+                    metrics.overhead_ms.append(overhead)
+                    headers.append((b"x-gateway-overhead-ms", f"{overhead:.2f}".encode()))
+                msg["headers"] = headers
             await send(msg)
 
+        # Past capacity, queued work only makes every call slower; refuse it before it costs anything.
+        shed = is_call and 0 < settings.max_inflight_calls <= self.calls_in_flight
+        if is_call and not shed:
+            self.calls_in_flight += 1
         try:
-            await self.app(scope, receive, _send)
+            if shed:
+                metrics.outcomes["shed"] += 1
+                await JSONResponse(
+                    ApiError(503, "overloaded", "gateway is at capacity; retry shortly",
+                             {"retry_after_s": 1}).body(),
+                    status_code=503, headers={"Retry-After": "1"})(scope, receive, _send)
+            else:
+                await self.app(scope, receive, _send)
         finally:
+            if is_call and not shed:
+                self.calls_in_flight -= 1
             logs.info("request", method=scope["method"], path=scope["path"], status=status["code"],
                       duration_ms=round((time.perf_counter() - started) * 1000, 2))
             logs.request_id_var.reset(token)
+            logs.tool_time_var.reset(tool_token)
 
 
 async def load_seed(gw: Gateway, path: str) -> None:
@@ -96,7 +119,7 @@ async def lifespan(app: FastAPI):
     logs.setup_logging()
     pool = await create_pool(settings.database_url, settings.db_pool_size)
     # No env proxies and no redirects: the URL guard must see the real destination.
-    client = httpx.AsyncClient(limits=httpx.Limits(max_connections=500, max_keepalive_connections=100),
+    client = httpx.AsyncClient(limits=httpx.Limits(max_connections=500, max_keepalive_connections=500),
                                timeout=None, follow_redirects=False, trust_env=False)
     gw = Gateway(pool, client)
     app.state.gw = gw

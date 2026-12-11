@@ -5,3 +5,5 @@ __pycache__/
 .pytest_cache/
 perf/results/
 .env
+# Scratch output from local perf runs.
+/perf-*

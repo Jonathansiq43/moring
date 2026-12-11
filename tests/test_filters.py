@@ -101,14 +101,15 @@ async def test_pii_masked_in_response_and_audit(client, stub, db):
     name = await make_tool(client, stub.url, "pii", [agent])
     r = await call(client, agent, name, {})
     assert r.status_code == 200
-    text = r.text
-    for raw in ("alex.example@example.com", "sam@example.org", "help@example.net", "555-0100", "010-0199",
-                "555.010.0142"):
-        assert raw not in text
+    raws = ("alex.example@example.com", "sam@example.org", "help@example.net", "555-0100", "010-0199",
+            "555.010.0142")
+    for raw in raws:
+        assert raw not in r.text
     customers = r.json()["result"]["customers"]
     assert customers[0] == {"name": "Alex Example", "email": "[EMAIL]", "phone": "[PHONE]"}
     payload = await db.fetchval("SELECT payload FROM audit_log WHERE call_id = $1", r.json()["call_id"])
-    assert "example.com" not in payload and "555" not in payload
+    for raw in raws:
+        assert raw not in payload
     events = json.loads(payload)["filter_events"]
     assert {"filter": "pii_mask", "action": "modified", "reason": "masked emails/phone numbers"} in events
 

@@ -1,9 +1,8 @@
-"""Signed webhook delivery with retries (outbox pattern)."""
+"""Signed webhook delivery with retries (outbox rows are written by finalize_call in schema.sql)."""
 
 import hashlib
 import hmac
 import time
-import uuid
 
 import asyncpg
 import httpx
@@ -41,21 +40,6 @@ def verify(secret: str, timestamp: str, body: bytes, signature: str, max_age_s: 
     except ValueError:
         return False
     return hmac.compare_digest(sign(secret, timestamp, body), signature)
-
-
-async def enqueue(conn: asyncpg.Connection, call_id: str, url: str, body: str) -> str:
-    """Write a delivery in the caller's transaction, next to the call's final state.
-
-    @param conn - Connection inside a transaction
-    @param call_id - Call the webhook reports on
-    @param url - Receiver URL
-    @param body - JSON body text
-    @returns - Delivery ID
-    """
-    delivery_id = str(uuid.uuid4())
-    await conn.execute("INSERT INTO webhook_deliveries (id, call_id, url, body) VALUES ($1, $2, $3, $4)",
-                       delivery_id, call_id, url, body)
-    return delivery_id
 
 
 async def deliver_due(pool: asyncpg.Pool, client: httpx.AsyncClient, batch: int = 20) -> int:

@@ -81,6 +81,23 @@ async def test_failed_probe_reopens(client, stub):
     assert (await call(client, agent, name, {})).json()["error"]["code"] == "circuit_open"
 
 
+async def test_overload_is_shed_with_503(spawn, db_url, stub):
+    gw = spawn(db_url, MAX_INFLIGHT_CALLS=3)
+    async with httpx.AsyncClient(base_url=gw.url, timeout=30) as c:
+        agents = [uid("agent"), uid("agent")]
+        name = await make_tool(c, stub.url, "slow", agents, max_concurrency=10)
+        await stub.config(name, min_s=1.0, max_s=1.0)
+        rs = await asyncio.gather(*[call(c, a, name, {}) for a in agents for _ in range(4)])
+        codes = [r.status_code for r in rs]
+        assert codes.count(200) == 3 and codes.count(503) == 5, codes
+        shed = next(r for r in rs if r.status_code == 503)
+        assert shed.json()["error"]["code"] == "overloaded" and shed.headers["retry-after"] == "1"
+        assert (await stub.stats(name))["received"] == 3
+        # The in-flight count drops back once the calls finish.
+        assert (await call(c, agents[0], name, {})).status_code == 200
+    gw.kill()
+
+
 async def test_retries_respect_the_breaker(spawn, db_url, stub):
     gw = spawn(db_url, BREAKER_THRESHOLD=2)
     async with httpx.AsyncClient(base_url=gw.url, timeout=30) as c:

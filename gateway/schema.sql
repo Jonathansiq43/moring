@@ -118,3 +118,92 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
     last_error text
 );
 CREATE INDEX IF NOT EXISTS webhook_due ON webhook_deliveries (next_attempt_at) WHERE status = 'pending';
+
+-- Hot paths are single statements so locks are held inside Postgres only,
+-- never across a round trip to a busy gateway event loop.
+
+-- Length-prefixed field for the audit hash; gateway/audit.py builds the same string.
+CREATE OR REPLACE FUNCTION audit_field(v text) RETURNS text LANGUAGE sql IMMUTABLE AS
+$$ SELECT CASE WHEN v IS NULL THEN '-1:' ELSE length(v) || ':' || v END $$;
+
+CREATE OR REPLACE FUNCTION audit_append(p_created timestamptz, p_created_text text, p_agent text, p_tool text,
+                                        p_call uuid, p_event text, p_payload text) RETURNS bigint
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_seq bigint;
+    v_prev text;
+    v_hash text;
+BEGIN
+    -- The head row lock serialises writers: no two records share a predecessor.
+    UPDATE audit_head SET last_seq = last_seq + 1 WHERE id = 1 RETURNING last_seq, last_hash INTO v_seq, v_prev;
+    v_hash := encode(sha256(convert_to(v_prev || '|' || v_seq || '|' || audit_field(p_created_text) || '|'
+        || audit_field(p_agent) || '|' || audit_field(p_tool) || '|' || audit_field(p_call::text) || '|'
+        || audit_field(p_event) || '|' || audit_field(p_payload), 'UTF8')), 'hex');
+    INSERT INTO audit_log (seq, created_at, agent_id, tool_name, call_id, event, payload, prev_hash, hash)
+    VALUES (v_seq, p_created, p_agent, p_tool, p_call, p_event, p_payload, v_prev, v_hash);
+    UPDATE audit_head SET last_hash = v_hash WHERE id = 1;
+    RETURN v_seq;
+END $$;
+
+-- Final state + webhook outbox + audit record, atomically. NULL when the call was not in p_from.
+CREATE OR REPLACE FUNCTION finalize_call(p_id uuid, p_status text, p_http int, p_response jsonb, p_from text[],
+                                         p_event text, p_created timestamptz, p_created_text text, p_payload text)
+RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    c record;
+BEGIN
+    UPDATE calls SET status = p_status, response_status = p_http, response = p_response, lease_until = NULL,
+                     updated_at = now()
+     WHERE id = p_id AND status = ANY(p_from)
+    RETURNING agent_id, tool_name, webhook_url INTO c;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    IF c.webhook_url IS NOT NULL THEN
+        INSERT INTO webhook_deliveries (id, call_id, url, body)
+        VALUES (gen_random_uuid(), p_id, c.webhook_url, jsonb_build_object(
+            'call_id', p_id, 'status', p_status, 'http_status', p_http, 'response', p_response)::text);
+    END IF;
+    RETURN audit_append(p_created, p_created_text, c.agent_id, c.tool_name, p_id, p_event, p_payload);
+END $$;
+
+-- Idempotency claim + sliding-window rate limit. Returns 'admitted', 'duplicate' or 'limited'.
+CREATE OR REPLACE FUNCTION admit_call(p_id uuid, p_agent text, p_tool text, p_key text, p_hash text, p_input jsonb,
+                                      p_mode text, p_status text, p_lease float8, p_webhook text, p_ttl float8,
+                                      p_request_id text, p_limit int, p_window float8,
+                                      OUT outcome text, OUT retry_after float8)
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_now timestamptz;
+    v_n int;
+    v_oldest timestamptz;
+BEGIN
+    retry_after := 0;
+    -- Blocks on the unique index while another request holds the same key.
+    INSERT INTO calls (id, agent_id, tool_name, idempotency_key, request_hash, input, mode, status, lease_until,
+                       webhook_url, approval_expires_at, request_id, next_run_at)
+    VALUES (p_id, p_agent, p_tool, p_key, p_hash, p_input, p_mode, p_status,
+            now() + make_interval(secs => p_lease), p_webhook, now() + make_interval(secs => p_ttl),
+            p_request_id, now())
+    ON CONFLICT (agent_id, idempotency_key) DO NOTHING;
+    IF NOT FOUND THEN
+        outcome := 'duplicate';
+        RETURN;
+    END IF;
+    -- Serialises only this (agent, tool) pair; that is what keeps the count exact.
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_agent || '|' || p_tool, 0));
+    v_now := clock_timestamp();
+    DELETE FROM rate_events
+     WHERE agent_id = p_agent AND tool_name = p_tool AND at <= v_now - make_interval(secs => p_window);
+    SELECT count(*), min(at) INTO v_n, v_oldest FROM rate_events
+     WHERE agent_id = p_agent AND tool_name = p_tool AND at > v_now - make_interval(secs => p_window);
+    IF v_n >= p_limit THEN
+        -- A refused call must not keep its idempotency key.
+        DELETE FROM calls WHERE id = p_id;
+        outcome := 'limited';
+        retry_after := p_window - extract(epoch FROM v_now - v_oldest);
+        RETURN;
+    END IF;
+    INSERT INTO rate_events (agent_id, tool_name, at) VALUES (p_agent, p_tool, v_now);
+    outcome := 'admitted';
+END $$;

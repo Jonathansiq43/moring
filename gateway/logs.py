@@ -3,10 +3,14 @@
 import contextvars
 import json
 import logging
+import logging.handlers
+import queue
 import sys
 import time
 
 request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
+# Seconds spent inside tools for this request; a list so child tasks add to the same total.
+tool_time_var: contextvars.ContextVar[list] = contextvars.ContextVar("tool_time", default=[0.0])
 
 
 class JsonFormatter(logging.Formatter):
@@ -33,12 +37,38 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(out, default=str)
 
 
+class _ContextQueueHandler(logging.handlers.QueueHandler):
+    """Captures the request ID before the record leaves the request's context."""
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        """Stamp the request ID, then hand over as usual.
+
+        @param record - Log record
+        @returns - Record for the queue
+        """
+        if not getattr(record, "request_id", None):
+            record.request_id = request_id_var.get()
+        return record
+
+
+_listener: logging.handlers.QueueListener | None = None
+
+
 def setup_logging() -> None:
-    """Send all logs to stdout as JSON."""
+    """Send all logs to stdout as JSON, written by a background thread.
+
+    A blocked stdout (slow pipe, full log driver) must never stall the event loop.
+    """
+    global _listener
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter())
+    q: queue.SimpleQueue = queue.SimpleQueue()
+    if _listener:
+        _listener.stop()
+    _listener = logging.handlers.QueueListener(q, handler)
+    _listener.start()
     root = logging.getLogger()
-    root.handlers = [handler]
+    root.handlers = [_ContextQueueHandler(q)]
     root.setLevel(logging.INFO)
     for noisy in ("uvicorn.access", "httpx", "httpcore"):
         logging.getLogger(noisy).setLevel(logging.WARNING)

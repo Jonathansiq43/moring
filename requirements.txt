@@ -2,5 +2,8 @@ fastapi==0.115.6
 uvicorn[standard]==0.32.1
 asyncpg==0.30.0
 httpx==0.28.1
+# httpcore retries a failing `import sniffio` on every request when it is missing.
+sniffio==1.3.1
 jsonschema==4.23.0
 cryptography==44.0.0
+psutil==6.1.0
