@@ -99,6 +99,8 @@ async def echo(request: Request):
         """Echo the input."""
         if c["delay_s"]:
             await asyncio.sleep(c["delay_s"])
+        if c.get("status"):
+            return c["status"], {"error": "forced status"}
         out = {"echo": inp}
         if c["echo_auth"]:
             out["auth"] = req.headers.get("authorization")
