@@ -1,0 +1,54 @@
+{
+  "tools": [
+    {
+      "name": "echo",
+      "url": "${STUBS_URL}/echo",
+      "input_schema": {"type": "object", "properties": {"message": {"type": "string", "maxLength": 1000}}, "required": ["message"], "additionalProperties": false},
+      "risk": "read",
+      "max_concurrency": 200
+    },
+    {
+      "name": "slow",
+      "url": "${STUBS_URL}/slow",
+      "input_schema": {"type": "object", "properties": {"job": {"type": "string"}}, "additionalProperties": false},
+      "risk": "read",
+      "max_concurrency": 5,
+      "timeout_s": 5
+    },
+    {
+      "name": "flaky",
+      "url": "${STUBS_URL}/flaky",
+      "input_schema": {"type": "object", "properties": {"n": {"type": "integer"}}, "additionalProperties": false},
+      "risk": "write",
+      "max_concurrency": 10
+    },
+    {
+      "name": "pii",
+      "url": "${STUBS_URL}/pii",
+      "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "additionalProperties": false},
+      "risk": "read"
+    },
+    {
+      "name": "hostile",
+      "url": "${STUBS_URL}/hostile",
+      "input_schema": {"type": "object", "properties": {"url": {"type": "string", "maxLength": 2048}}, "required": ["url"], "additionalProperties": false},
+      "output_schema": {"type": "object", "required": ["title", "url", "text"], "properties": {"title": {"type": "string"}, "url": {"type": "string"}, "text": {"type": "string"}}},
+      "max_output_bytes": 16384,
+      "risk": "read"
+    },
+    {
+      "name": "destructive",
+      "url": "${STUBS_URL}/destructive",
+      "input_schema": {"type": "object", "properties": {"record_id": {"type": "string"}}, "required": ["record_id"], "additionalProperties": false},
+      "risk": "destructive",
+      "on_crash": "fail"
+    }
+  ],
+  "permissions": {
+    "agent-1": ["echo", "slow", "flaky", "pii", "hostile", "destructive"],
+    "agent-2": ["echo", "pii"]
+  },
+  "credentials": {
+    "echo": "${ECHO_TOOL_KEY}"
+  }
+}
